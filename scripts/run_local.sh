@@ -29,6 +29,7 @@ start() {
           --host 127.0.0.1 --port 18083 >"$RUN_DIR/$name.log" 2>&1 & ;;
       gateway)
         MOCK_APISERVER_URL=http://127.0.0.1:18081 \
+        BACKEND_TARGETS=127.0.0.1:18082,127.0.0.1:18083 \
         python3 -m uvicorn app.gateway:app --host 127.0.0.1 --port "$port" \
           >"$RUN_DIR/$name.log" 2>&1 & ;;
     esac

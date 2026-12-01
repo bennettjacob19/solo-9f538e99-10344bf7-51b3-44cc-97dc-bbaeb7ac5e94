@@ -48,5 +48,7 @@ services:
         condition: service_healthy
     environment:
       MOCK_APISERVER_URL: http://mock-apiserver:8000
+      # 实收核对/清空的固定目标：两个演练后端，与 EndpointSlice 名单无关
+      BACKEND_TARGETS: backend-a:8000,backend-b:8000
     ports:
       - "8080:8000"

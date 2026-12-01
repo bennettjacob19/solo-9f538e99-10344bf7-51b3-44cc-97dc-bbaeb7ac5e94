@@ -9,6 +9,10 @@
   T4 Watch 断线：从最后已应用 RV 续接，断线期间的变更续接后生效
   T5 410 + 拖慢重列：选路时限到期 => 503；重列完成后核对后端从未收到该单（不补发）
   T6 已转发工单：重列期间照常等后端回执
+  T7 实收核对与名单解耦：后端被摘除后实收仍可查；失联后端被标出
+  T8 清空两端确认制：一端失败不报完成；期间工单照常转发；恢复后续办，
+     清空生效后到达的新单保留
+  T9 清空回执丢失：单端清空可续办，重试幂等不伤新单，且不影响另一端
 用法: python3 smoke_test.py [gateway_base_url]
 """
 from __future__ import annotations
@@ -84,9 +88,48 @@ def records() -> dict:
     return out
 
 
+def direct(addr: str, method: str, path: str, payload: dict | None = None,
+           timeout: float = 8.0):
+    """绕过网关直连某个后端（故障注入用）。"""
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(
+        f"http://{addr}{path}", data=data, method=method,
+        headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read().decode())
+
+
+def backend_addrs() -> list[str]:
+    """演练全部后端的 address（host:port），含暂不可查的。"""
+    _, rec = call("GET", "/backends/records")
+    return [b["address"] for b in rec["backends"]]
+
+
+def backend_map() -> dict:
+    """后端名 -> address（要求此刻后端都可查）。"""
+    _, rec = call("GET", "/backends/records")
+    return {b["backend"]: b["address"] for b in rec["backends"] if "error" not in b}
+
+
+def set_fault(addr: str, mode: str) -> None:
+    code, body = direct(addr, "POST", "/fault", {"mode": mode})
+    if code != 200:
+        raise RuntimeError(f"set_fault {addr} {mode} -> {code} {body}")
+
+
 def reset_all() -> None:
+    # 先尽力解除后端故障注入，避免上一个用例的残留影响本用例
+    for addr in backend_addrs():
+        try:
+            direct(addr, "POST", "/fault", {"mode": "none"})
+        except Exception:
+            pass
     call("POST", "/mock/reset", {})
-    call("POST", "/backends/records/reset", {})
+    # new_session：放弃可能残留的清空会话，重新取水位清到当前时刻
+    call("POST", "/backends/records/reset", {"new_session": True})
     time.sleep(0.6)
 
 
@@ -231,6 +274,130 @@ def main() -> int:
     check("T6 后端确实实收",
           any("T6-INFLIGHT" in v for v in rec.values()), str(rec))
     call("POST", "/mock/relist-delay", {"seconds": 0})
+    reset_all()
+
+    # ---------------- T7 摘除后端后实收仍可查、失联被标出 ----------------
+    print("T7 摘除 B 后实收仍可查、失联后端被标出")
+    reset_all(); wait_synced()
+    names = backend_map()
+    b_addr = names["backend-b"]
+    b_port = int(b_addr.rsplit(":", 1)[1])
+    for i in range(4):
+        order(f"T7-{i}")
+    rec = records()
+    check("T7 前置：两后端都有实收",
+          len(rec.get("backend-a", [])) >= 1 and len(rec.get("backend-b", [])) >= 1,
+          str(rec))
+    b_seen = list(rec["backend-b"])
+    # 从 EndpointSlice 摘除 B（初始名单里 B 在 orders-shard-1）
+    remove("orders-shard-1")
+    time.sleep(0.5)
+    _, st = call("GET", "/status")
+    check("T7 B 已不在 Ready 名单",
+          all(e["port"] != b_port for e in st["tracker"]["readyEndpoints"]),
+          str(st["tracker"]["readyEndpoints"]))
+    rec = records()
+    check("T7 摘除后仍能查到 B 已收工单", rec.get("backend-b") == b_seen, str(rec))
+    # B 失联（故障注入）：网关侧必须标出，而不是静默漏掉
+    set_fault(b_addr, "offline")
+    _, raw = call("GET", "/backends/records")
+    entry = [b for b in raw["backends"] if b["address"] == b_addr][0]
+    check("T7 失联后端被标出（error）", "error" in entry, str(entry))
+    check("T7 失联后端的记录不被丢弃性展示",
+          all(b["address"] != b_addr or "count" not in b for b in raw["backends"]), "")
+    set_fault(b_addr, "none")
+    _, raw = call("GET", "/backends/records")
+    entry = [b for b in raw["backends"] if b["address"] == b_addr][0]
+    check("T7 恢复后实收重新可查",
+          "error" not in entry and entry["count"] == len(b_seen), str(entry))
+
+    # ---------------- T8 清空两端确认 + 失联续办 + 新单保留 ----------------
+    print("T8 清空需两端确认；失联可续办；生效后新单保留")
+    reset_all(); wait_synced()
+    names = backend_map()
+    b_addr = names["backend-b"]
+    old_orders = {"T8-0", "T8-1", "T8-2", "T8-3"}
+    for no in sorted(old_orders):
+        order(no)
+    rec = records()
+    check("T8 前置：两后端都有实收",
+          len(rec.get("backend-a", [])) >= 1 and len(rec.get("backend-b", [])) >= 1,
+          str(rec))
+    # B 清空执行失败（模拟失联/故障）
+    set_fault(b_addr, "fail_reset")
+    _, res = call("POST", "/backends/records/reset", {})
+    check("T8 一端失败时整体不报完成", res.get("ok") is False, str(res.get("pending")))
+    check("T8 未确认端是 B", res.get("pending") == [b_addr], str(res.get("pending")))
+    rec = records()
+    check("T8 A 已被清空",
+          all(no not in old_orders for no in rec.get("backend-a", [])), str(rec))
+    check("T8 B 旧单仍在（未确认）",
+          any(no in old_orders for no in rec.get("backend-b", [])), str(rec))
+    # 清空未完成期间，工单照常转发（确保 B 也收到新单）
+    got_new_on_b = False
+    for i in range(8):
+        code, _ = order(f"T8-DURING-{i}")
+        if code != 200:
+            break
+        rec = records()
+        if any(no.startswith("T8-DURING") for no in rec.get("backend-b", [])):
+            got_new_on_b = True
+            break
+    check("T8 清空期间工单照常转发到 B", got_new_on_b, str(rec))
+    # 会话挂起状态对网页可见
+    _, raw = call("GET", "/backends/records")
+    check("T8 清空会话挂起且 B 未确认",
+          bool(raw.get("purge")) and b_addr in raw["purge"]["pending"],
+          str(raw.get("purge")))
+    # B 恢复，续办同一次清空（水位不变）
+    set_fault(b_addr, "none")
+    _, res = call("POST", "/backends/records/reset", {})
+    check("T8 恢复后续办完成",
+          res.get("ok") is True and res.get("completed") is True, str(res.get("pending")))
+    rec = records()
+    check("T8 续办后旧单已清",
+          all(no not in old_orders for no in rec.get("backend-b", [])), str(rec))
+    check("T8 清空生效期间新到的单被保留",
+          any(no.startswith("T8-DURING") for no in rec.get("backend-b", [])), str(rec))
+    _, raw = call("GET", "/backends/records")
+    check("T8 会话已结束", raw.get("purge") is None, str(raw.get("purge")))
+
+    # ---------------- T9 回执丢失 + 单端清空 ----------------
+    print("T9 清空回执丢失可续办；单端清空不影响另一端")
+    reset_all(); wait_synced()
+    names = backend_map()
+    b_addr = names["backend-b"]
+    for i in range(4):
+        order(f"T9-{i}")
+    rec = records()
+    check("T9 前置：B 有实收", len(rec.get("backend-b", [])) >= 1, str(rec))
+    a_before = list(rec.get("backend-a", []))
+    # B 执行清空但回执丢失
+    set_fault(b_addr, "reset_then_fail")
+    _, res = call("POST", "/backends/records/reset", {"backend": b_addr})
+    check("T9 回执丢失时报未确认",
+          res.get("ok") is False and res.get("pending") == [b_addr], str(res))
+    rec = records()
+    check("T9 B 实际已执行清空", rec.get("backend-b") == [], str(rec))
+    check("T9 单端清空不影响 A", rec.get("backend-a") == a_before, str(rec))
+    # 清空生效后 B 收到新单
+    got_new = False
+    for i in range(8):
+        order(f"T9-NEW-{i}")
+        rec = records()
+        if any(no.startswith("T9-NEW") for no in rec.get("backend-b", [])):
+            got_new = True
+            break
+    check("T9 清空生效后 B 收到新单", got_new, str(rec))
+    # 恢复回执，续办同一端：重试幂等，不伤不到水位之后的新单
+    set_fault(b_addr, "none")
+    _, res = call("POST", "/backends/records/reset", {"backend": b_addr})
+    check("T9 续办后确认完成", res.get("ok") is True, str(res))
+    rec = records()
+    check("T9 续办不清新单（水位幂等）",
+          any(no.startswith("T9-NEW") for no in rec.get("backend-b", [])), str(rec))
+    _, raw = call("GET", "/backends/records")
+    check("T9 会话已结束", raw.get("purge") is None, str(raw.get("purge")))
     reset_all()
 
     print("\n".join(RESULTS))

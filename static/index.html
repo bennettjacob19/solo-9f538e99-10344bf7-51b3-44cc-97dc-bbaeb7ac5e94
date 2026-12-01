@@ -116,7 +116,18 @@
 
   <!-- 后端实收 -->
   <section class="panel" style="grid-column:1/-1">
-    <h2>⑤ 后端实收记录（以两个 HTTP 后端自身落库为准）</h2>
+    <h2>⑤ 后端实收记录（以两个 HTTP 后端自身落库为准；被摘除的后端也照查）</h2>
+    <div class="row" style="align-items:center">
+      <div style="flex:0 0 auto">
+        <button class="danger" id="purgeBtn" onclick="purgeAll()">清空全部实收（两端确认才完成）</button>
+      </div>
+      <div style="flex:1" class="muted" id="purgeStatus"></div>
+    </div>
+    <table>
+      <thead><tr><th>后端</th><th>地址</th><th>Ready 名单</th><th>实收条数</th><th>状态</th><th>操作</th></tr></thead>
+      <tbody id="backendRows"></tbody>
+    </table>
+    <h2 style="margin-top:14px">实收明细</h2>
     <table><thead><tr><th>后端</th><th>序号</th><th>单号</th><th>详情</th><th>实收时间</th></tr></thead>
       <tbody id="recordRows"></tbody></table>
     <p class="muted" id="recordHint"></p>
@@ -171,15 +182,50 @@ async function refresh() {
 
     $('trackerLog').textContent = t.log.map(l=>`[${fmt(l.at)}] ${l.message}`).join('\n') || '暂无日志';
 
+    // 后端总览：被摘除的标「已摘除」，查不到的标「暂不可查」，清空未确认的标出
+    const purge = rec.purge;
+    const pending = purge ? purge.pending : [];
+    const bRows = [];
+    for (const b of rec.backends) {
+      const readyBadge = b.in_ready_set
+        ? '<span class="badge ok">在名单中</span>'
+        : '<span class="badge warn">已摘除</span>';
+      let status;
+      if (b.error) status = '<span class="badge err">暂不可查</span>';
+      else if (pending.includes(b.address)) status = '<span class="badge warn">清空未确认</span>';
+      else status = '<span class="badge ok">正常</span>';
+      bRows.push(`<tr>
+        <td>${b.backend || b.address}</td>
+        <td class="pill">${b.address}</td>
+        <td>${readyBadge}</td>
+        <td>${b.error ? '-' : b.count}</td>
+        <td>${status}${b.error ? `<div class="muted">${b.error}</div>` : ''}</td>
+        <td><button class="ghost" style="margin:0;padding:4px 10px"
+              onclick="purgeOne('${b.address}')">清空该端</button></td>
+      </tr>`);
+    }
+    $('backendRows').innerHTML = bRows.join('');
+    // 清空会话横幅：有未确认端时提示可续办
+    if (purge && purge.pending.length) {
+      $('purgeStatus').innerHTML =
+        `清空会话 #${purge.id} 进行中（已尝试 ${purge.attempts} 次）：未确认 <b>${purge.pending.join('、')}</b>。` +
+        '该端恢复后点「继续清空」续办；水位已固定，清空生效后新到的单会被保留。';
+      $('purgeBtn').textContent = '继续清空（未确认：' + purge.pending.join('、') + '）';
+    } else {
+      $('purgeStatus').textContent =
+        '全部清空需两端都确认才报完成；未确认的一端会标在上面，恢复后可继续。';
+      $('purgeBtn').textContent = '清空全部实收（两端确认才完成）';
+    }
+
     const recRows = [];
     for (const b of rec.backends) {
-      if (b.error) { recRows.push(`<tr><td>${b.backend}</td><td colspan=4 class="muted">查询失败：${b.error}</td></tr>`); continue; }
+      if (b.error) { recRows.push(`<tr><td>${b.backend || b.address}</td><td colspan=4 class="muted">暂不可查：${b.error}</td></tr>`); continue; }
       (b.records||[]).forEach(r=>recRows.push(
         `<tr><td>${r.backend}</td><td>${r.seq}</td><td class="pill">${r.order_no}</td>
          <td>${r.detail||''}</td><td>${fmt(r.received_at)}</td></tr>`));
     }
     $('recordRows').innerHTML = recRows.join('') || '<tr><td colspan=5 class=muted>后端暂无实收记录</td></tr>';
-    const counts = rec.backends.map(b=>`${b.backend}: ${b.count ?? '-'} 单`).join('　');
+    const counts = rec.backends.map(b=>`${b.backend || b.address}: ${b.count ?? '-'} 单`).join('　');
     $('recordHint').textContent = counts + '（503 的工单不会出现在这里——网关未转发且不补发）';
   } catch(e) { /* 刷新失败保留下一周期重试 */ }
 }
@@ -224,10 +270,29 @@ async function submitOrder() {
   $('orderNo').value = 'WO-' + String(n+1).padStart(4,'0');
   refresh();
 }
+async function purgeAll() {
+  const r = await api('/backends/records/reset', {method:'POST', body:'{}'});
+  reportPurge(r.data);
+}
+async function purgeOne(addr) {
+  const r = await api('/backends/records/reset', {method:'POST',
+    body:JSON.stringify({backend: addr})});
+  reportPurge(r.data);
+}
+function reportPurge(d) {
+  if (!d) { toast('清空请求失败', false); return; }
+  if (d.ok && d.completed) toast('实收记录已清空：全部后端已确认');
+  else if (d.ok) toast('本次目标已确认；会话仍有未确认：' + (d.pending||[]).join('、'));
+  else toast('清空未完成，未确认：' + ((d.pending||[]).join('、') || d.error || '未知'), false);
+  refresh();
+}
 async function resetAll() {
   await api('/mock/reset', {method:'POST', body:'{}'});
-  await api('/backends/records/reset', {method:'POST', body:'{}'});
-  toast('已重置分片与实收记录'); refresh();
+  const r = await api('/backends/records/reset', {method:'POST',
+    body:JSON.stringify({new_session:true})});
+  if (r.data && r.data.ok) toast('已重置分片与实收记录');
+  else toast('分片已重置；实收清空未完成：' + (((r.data||{}).pending)||[]).join('、'), false);
+  refresh();
 }
 refresh(); setInterval(refresh, 1000);
 </script>

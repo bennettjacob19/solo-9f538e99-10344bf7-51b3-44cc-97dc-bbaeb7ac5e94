@@ -23,15 +23,22 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .purge import BackendTarget, PurgeManager, parse_targets
 from .tracker import EndpointTracker
 
 MOCK_APISERVER = os.environ.get("MOCK_APISERVER_URL", "http://mock-apiserver:8000")
+# 演练的全部固定后端（实收核对/清空的目标），与 EndpointSlice 名单无关：
+# 后端即使被从分片摘下，网关也照查它的实收、清空也要它确认。
+BACKEND_TARGETS: List[BackendTarget] = parse_targets(
+    os.environ.get("BACKEND_TARGETS", "backend-a:8000,backend-b:8000")
+)
 
 app = FastAPI(title="order-ingress-gateway")
 tracker = EndpointTracker(MOCK_APISERVER)
 
 _watch_task: Optional[asyncio.Task] = None
 _forward_client: Optional[httpx.AsyncClient] = None
+_purge: Optional[PurgeManager] = None
 # 503 工单只做计数留痕，绝不保留单据本身用于补发
 _metrics = {"accepted": 0, "rejected_relist_timeout": 0, "rejected_no_endpoint": 0, "forward_errors": 0}
 
@@ -47,8 +54,9 @@ class OrderRequest(BaseModel):
 
 @app.on_event("startup")
 async def _startup() -> None:
-    global _watch_task, _forward_client
+    global _watch_task, _forward_client, _purge
     _forward_client = httpx.AsyncClient()
+    _purge = PurgeManager(_forward_client, BACKEND_TARGETS)
 
     async def _run_tracker() -> None:
         try:
@@ -193,52 +201,61 @@ async def ctl_reset():
 
 
 # ---------------------------------------------------------------------------
-# 后端实收记录（按 EndpointSlice 里出现过的后端地址抓取）
+# 后端实收记录（目标是演练的固定后端名单，与 EndpointSlice 名单无关）
 # ---------------------------------------------------------------------------
 @app.get("/backends/records")
 async def backend_records() -> Dict[str, Any]:
+    """实收核对：永远查询演练的全部固定后端。
+
+    被摘除的后端照样查；查不到的后端带 error 字段，网页据此标出
+    「暂不可查」。响应里附带当前清空会话状态（未确认的一端）。
+    """
     snap = await tracker.snapshot()
-    # 收集所有出现过的 (ip, port)，非 Ready / 已摘除的后端也尽量查一次
-    targets = sorted(
-        {(ep["ip"], ep["port"]) for shard in snap["shards"].values() for ep in shard}
-    )
+    ready = {(ep["ip"], ep["port"]) for ep in snap["readyEndpoints"]}
     assert _forward_client is not None
-    results: List[Dict[str, Any]] = []
 
-    async def fetch(target: tuple) -> None:
-        host, port = target
+    async def fetch(t: BackendTarget) -> Dict[str, Any]:
+        base: Dict[str, Any] = {
+            "address": t.address,
+            "in_ready_set": (t.host, t.port) in ready,
+        }
         try:
-            resp = await _forward_client.get(f"http://{host}:{port}/records", timeout=5.0)
-            results.append(resp.json())
+            resp = await _forward_client.get(f"{t.base_url}/records", timeout=5.0)
+            if resp.status_code != 200:
+                return {**base, "backend": t.address,
+                        "error": f"HTTP {resp.status_code}"}
+            return {**base, **resp.json(), "address": t.address}
         except httpx.HTTPError as exc:
-            results.append({"backend": f"{host}:{port}", "error": repr(exc)})
+            return {**base, "backend": t.address, "error": repr(exc)}
 
-    await asyncio.gather(*(fetch(t) for t in targets))
-    return {"backends": results}
+    results = await asyncio.gather(*(fetch(t) for t in BACKEND_TARGETS))
+    return {
+        "backends": list(results),
+        "purge": await _purge.status() if _purge else None,
+    }
 
 
 @app.post("/backends/records/reset")
-async def backend_records_reset() -> Dict[str, Any]:
-    snap = await tracker.snapshot()
-    targets = sorted(
-        {(ep["ip"], ep["port"]) for shard in snap["shards"].values() for ep in shard}
-    )
-    assert _forward_client is not None
+async def backend_records_reset(payload: Optional[Dict[str, Any]] = None) -> JSONResponse:
+    """清空实收记录（两端确认制）。
 
-    async def reset(target: tuple) -> Dict[str, Any]:
-        host, port = target
-        try:
-            resp = await _forward_client.post(
-                f"http://{host}:{port}/records/reset", timeout=5.0
-            )
-            return resp.json()
-        except httpx.HTTPError as exc:
-            return {"backend": f"{host}:{port}", "error": repr(exc)}
+    body 均可选：
+      {}                         清空全部演练后端；有未完成会话时续办这次清空
+      {"backend": "host:port"}   只清 / 续办指定后端
+      {"new_session": true}      放弃未完成的会话，重新取水位开新会话
 
-    done = await asyncio.gather(*(reset(t) for t in targets))
-    for key in _metrics:
-        _metrics[key] = 0
-    return {"ok": True, "results": list(done)}
+    全部目标确认才 ok=true；任一端失联或回执丢失都会挂在 pending 里，
+    会话保留（水位不前进），恢复后用同样水位继续，新到的单不受影响。
+    """
+    assert _purge is not None
+    payload = payload or {}
+    only = [str(payload["backend"])] if payload.get("backend") else None
+    result = await _purge.purge(only=only, fresh=bool(payload.get("new_session")))
+    if result.get("completed") and result.get("covers_all"):
+        for key in _metrics:
+            _metrics[key] = 0
+    status_code = 200 if "error" not in result else 422
+    return JSONResponse(status_code=status_code, content=result)
 
 
 # ---------------------------------------------------------------------------
